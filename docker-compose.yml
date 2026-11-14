@@ -1,31 +1,39 @@
-version: '3.8'
-
 services:
-  minio:
-    image: minio/minio:latest
-    container_name: minio_datalake
-    ports:
-      - "9000:9000"
-      - "9001:9001"
+  db:
+    image: postgres:17-alpine
+    container_name: healthcare_postgres
+    restart: unless-stopped
     environment:
-      MINIO_ROOT_USER: admin
-      MINIO_ROOT_PASSWORD: password123
-    command: server /data --console-address ":9001"
-    volumes:
-      - minio_data:/data
-
-  postgres_gold:
-    image: postgres:15
-    container_name: postgres_warehouse
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     ports:
-      - "5432:5432"
-    environment:
-      POSTGRES_USER: data_engineer
-      POSTGRES_PASSWORD: password123
-      POSTGRES_DB: icu_warehouse
+      - "${POSTGRES_PORT:-5432}:5432"
+    # Moderate settings for bulk loading millions of rows.
+    # Lower them if Docker Desktop has less than 4 GB of memory.
+    shm_size: 512mb
+    command:
+      - postgres
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - work_mem=32MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - max_wal_size=4GB
+      - -c
+      - checkpoint_timeout=15min
     volumes:
-      - pg_data:/var/lib/postgresql/data
+      - postgres_data:/var/lib/postgresql/data
+      # Runs once, only when the volume is empty (a fresh clone):
+      # creates schemas and tables from database/init/*.sql
+      - ./database/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
 volumes:
-  minio_data:
-  pg_data:
+  postgres_data:
