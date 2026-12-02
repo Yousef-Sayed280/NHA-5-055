@@ -1,11 +1,20 @@
 """
-Complete ETL runner: raw -> staging -> warehouse -> quality checks.
+Complete ETL runner: raw -> staging (cleansing) -> warehouse -> quality checks.
 
-    python pipeline.py                 full run
-    python pipeline.py --checks-only   only reconciliation + data quality
+    python pipeline.py                    full run (staging + warehouse + checks)
+    python pipeline.py --step staging     raw -> staging only
+    python pipeline.py --step warehouse   staging -> warehouse only
+                                          (= --step dimensions, then --step facts)
+    python pipeline.py --step checks      reconciliation + data quality only
+    python pipeline.py --rebuild          empty staging + warehouse and rebuild
+                                          them from raw (the CSV is not re-read)
 
 Design (built for millions of rows)
-- Each SQL file in sql/warehouse/ reads only rows in (:from_row, :to_row].
+- Every run first applies database/init/*.sql (idempotent), so new
+  functions / tables reach existing databases automatically.
+- Staging rows get an increasing staging_id. Each SQL file in
+  database/warehouse/ reads only rows in (:from_id, :to_id] and keeps its own
+  watermark, so several source files can be loaded one after another.
 - Work is split into chunks (WAREHOUSE_CHUNK_ROWS, default 250,000). Every
   chunk is ONE transaction: load + watermark + log. A crash loses at most
   one chunk and the next run resumes from the last committed chunk.
@@ -13,6 +22,8 @@ Design (built for millions of rows)
 - Order: dimensions, then fact_encounters, then the other facts.
 """
 
+import argparse
+import logging
 import os
 import re
 import sys
@@ -22,15 +33,26 @@ from pathlib import Path
 from sqlalchemy import text
 
 from config.database import engine
+from config.runtime import (
+    EXIT_BUSY, EXIT_FAILED, EXIT_INTERRUPTED, EXIT_OK, EXIT_SCHEMA,
+    PipelineBusy, pipeline_lock, setup_logging,
+)
+from ingestion.cleansing_rules import expected_staging_types
 from ingestion.raw_to_staging import transfer_raw_to_staging
 from quality_checks import run_quality_checks
 
 
-SQL_DIR = Path(__file__).resolve().parent / "database" / "warehouse"
+PROJECT_ROOT = Path(__file__).resolve().parent
+# Applied in name order: 01_schema.sql, 02_marts.sql, ...
+SCHEMA_DIR = PROJECT_ROOT / "database" / "init"
+SQL_DIR = PROJECT_ROOT / "database" / "warehouse"
 CHUNK_ROWS = int(os.getenv("WAREHOUSE_CHUNK_ROWS", "250000"))
 
-# Any constant. Prevents two runs at the same time.
-PIPELINE_LOCK_ID = 727301
+log = logging.getLogger("pipeline")
+
+
+class SchemaError(RuntimeError):
+    pass
 
 
 def utc_now_naive():
@@ -38,16 +60,84 @@ def utc_now_naive():
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-def ensure_watermark_table():
-    with engine.begin() as connection:
-        connection.execute(text("""
-            CREATE TABLE IF NOT EXISTS staging.etl_watermark (
-                step_name   VARCHAR(100) PRIMARY KEY,
-                last_row    BIGINT      NOT NULL DEFAULT 0,
-                updated_at  TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-        """))
+# --------------------------------------------------------------------------
+# Schema
+# --------------------------------------------------------------------------
 
+def get_staging_columns(connection):
+    return dict(connection.execute(text("""
+        SELECT column_name, data_type
+        FROM information_schema.columns
+        WHERE table_schema = 'staging'
+          AND table_name = 'stg_healthcare_records';
+    """)).all())
+
+
+def ensure_schema():
+    """Apply database/init/*.sql and check the staging table matches the rules."""
+    with engine.begin() as connection:
+
+        existing = get_staging_columns(connection)
+        if existing and "staging_id" not in existing:
+            raise SchemaError(
+                "staging.stg_healthcare_records still has the old all-TEXT "
+                "layout (no cleansing).\nRun once:  python pipeline.py --rebuild"
+                "\n(rebuilds staging + warehouse from raw; the CSV is not re-read)"
+            )
+
+        # Plain psycopg execute (no parameters): runs the whole multi-statement
+        # file as-is, without SQLAlchemy treating ':' as bind parameters.
+        for schema_file in sorted(SCHEMA_DIR.glob("*.sql")):
+            connection.connection.driver_connection.execute(
+                schema_file.read_text(encoding="utf-8")
+            )
+
+        actual = get_staging_columns(connection)
+
+    mismatches = [
+        f"{name}: table has {actual.get(name, 'no column')}, rules expect {expected}"
+        for name, expected in expected_staging_types().items()
+        if actual.get(name) != expected
+    ]
+    if mismatches:
+        raise SchemaError(
+            "Staging table does not match ingestion/cleansing_rules.py:\n  "
+            + "\n  ".join(mismatches)
+            + "\nFix database/init/01_schema.sql or the rules, then run "
+              "python pipeline.py --rebuild"
+        )
+
+
+def rebuild():
+    """Drop staging, empty the warehouse, reset watermarks. Raw is kept."""
+    log.info("REBUILD: dropping staging rows and emptying the warehouse "
+          "(raw layer is kept)...")
+
+    with engine.begin() as connection:
+        connection.execute(text(
+            "DROP TABLE IF EXISTS staging.stg_healthcare_records;"
+        ))
+
+        warehouse_tables = connection.execute(text("""
+            SELECT string_agg(format('%I.%I', schemaname, tablename), ', ')
+            FROM pg_tables
+            WHERE schemaname = 'warehouse';
+        """)).scalar_one()
+
+        if warehouse_tables:
+            connection.execute(text(
+                f"TRUNCATE {warehouse_tables} RESTART IDENTITY;"
+            ))
+
+        if connection.execute(text(
+            "SELECT to_regclass('staging.etl_watermark')"
+        )).scalar_one():
+            connection.execute(text("DELETE FROM staging.etl_watermark;"))
+
+
+# --------------------------------------------------------------------------
+# Warehouse
+# --------------------------------------------------------------------------
 
 def load_order(sql_file):
     """Dimensions first, then fact_encounters, then the other facts."""
@@ -63,10 +153,10 @@ def load_order(sql_file):
     return (group, sql_file.stem)
 
 
-def get_staged_max_row():
+def get_staged_max_id():
     with engine.connect() as connection:
         return connection.execute(text("""
-            SELECT COALESCE(MAX(source_row_number), 0)
+            SELECT COALESCE(MAX(staging_id), 0)
             FROM staging.stg_healthcare_records;
         """)).scalar_one()
 
@@ -103,29 +193,29 @@ def write_log(connection, step_name, started_at, status,
     })
 
 
-def run_step(sql_file, to_row):
+def run_step(sql_file, to_id):
     """Run one SQL file chunk by chunk. Returns True if it did any work."""
     step_name = sql_file.stem
-    last_row = get_watermark(step_name)
+    last_id = get_watermark(step_name)
 
-    if last_row >= to_row:
-        print(f"[skip] {step_name}: already up to date.")
+    if last_id >= to_id:
+        log.info(f"[skip] {step_name}: already up to date.")
         return False
 
     statement = text(sql_file.read_text(encoding="utf-8"))
-    total_inserted = 0
-    first_row = last_row
+    total_affected = 0
+    first_id = last_id
 
-    while last_row < to_row:
-        chunk_end = min(last_row + CHUNK_ROWS, to_row)
+    while last_id < to_id:
+        chunk_end = min(last_id + CHUNK_ROWS, to_id)
         started_at = utc_now_naive()
-        source_rows = chunk_end - last_row
+        source_rows = chunk_end - last_id
 
         try:
             with engine.begin() as connection:
                 result = connection.execute(
                     statement,
-                    {"from_row": last_row, "to_row": chunk_end}
+                    {"from_id": last_id, "to_id": chunk_end}
                 )
                 rows_affected = max(result.rowcount, 0)
 
@@ -146,81 +236,130 @@ def run_step(sql_file, to_row):
                 write_log(connection, step_name, started_at,
                           "failed", source_rows, 0, str(error)[:4000])
 
-            print(f"\n[FAIL] {step_name} at rows ({last_row}, {chunk_end}]: {error}")
+            log.error(f"[FAIL] {step_name} at staging_id ({last_id}, {chunk_end}]: {error}")
             raise
 
-        total_inserted += rows_affected
-        last_row = chunk_end
-        if sys.stdout.isatty():  # live progress only in a real terminal
-            print(f"       {step_name}: {last_row:,}/{to_row:,}", end="\r", flush=True)
+        total_affected += rows_affected
+        last_id = chunk_end
 
-    print(f"[ ok ] {step_name}: rows ({first_row:,}, {to_row:,}] -> "
-          f"{total_inserted:,} inserted" + " " * 20)
+    log.info(f"[ ok ] {step_name}: staging_id ({first_id:,}, {to_id:,}] -> "
+          f"{total_affected:,} inserted/updated")
     return True
 
 
-def run_all():
-    ensure_watermark_table()
-
-    # Stage 1: raw -> staging
-    transfer_raw_to_staging()
-
-    # Stage 2: staging -> warehouse
-    sql_files = sorted(SQL_DIR.glob("*.sql"), key=load_order)
+def run_warehouse(part="warehouse"):
+    """
+    Staging -> warehouse. part: "dimensions", "facts" or "warehouse" (both).
+    Returns True if it did any work.
+    """
+    sql_files = [
+        f for f in sorted(SQL_DIR.glob("*.sql"), key=load_order)
+        if part == "warehouse" or f.stem.startswith("dim_") == (part == "dimensions")
+    ]
 
     if not sql_files:
-        print(f"No SQL files found in {SQL_DIR}")
+        log.info(f"No SQL files found in {SQL_DIR}")
         return False
 
-    to_row = get_staged_max_row()
-    print(f"\nWarehouse load up to staging row {to_row:,}\n")
+    to_id = get_staged_max_id()
+    if part == "facts":
+        # Never load facts for rows whose dimensions are not loaded yet:
+        # their keys would silently become NULL / unknown.
+        to_id = min([to_id] + [
+            get_watermark(f.stem) for f in SQL_DIR.glob("dim_*.sql")
+        ])
+    log.info(f"Warehouse load up to staging_id {to_id:,}")
 
     loaded_something = False
     for sql_file in sql_files:
-        if run_step(sql_file, to_row):
+        if run_step(sql_file, to_id):
             loaded_something = True
 
     return loaded_something
 
 
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Run the ETL pipeline.")
+    parser.add_argument(
+        "--step",
+        choices=["all", "staging", "warehouse", "dimensions", "facts", "checks"],
+        default="all",
+        help="all = staging + warehouse + checks (default). "
+             "Airflow runs each step as its own task.",
+    )
+    parser.add_argument(
+        "--checks-only", action="store_true",
+        help="Same as --step checks (kept for old commands).",
+    )
+    parser.add_argument(
+        "--rebuild", action="store_true",
+        help="Drop staging and empty the warehouse, then rebuild both from "
+             "raw (use after changing cleansing rules). Implies --step all.",
+    )
+    args = parser.parse_args()
+    if args.checks_only:
+        args.step = "checks"
+    if args.rebuild:
+        args.step = "all"
+    return args
+
+
+def run(args):
+    """Run the requested step(s). Returns True when no error check failed."""
+    step = args.step
+
+    if args.rebuild:
+        rebuild()
+
+    ensure_schema()
+
+    if step in ("all", "staging"):
+        transfer_raw_to_staging()
+
+    loaded_something = False
+    if step in ("all", "warehouse", "dimensions", "facts"):
+        loaded_something = run_warehouse(
+            "warehouse" if step == "all" else step)
+
+    # Quality checks scan whole tables. In a full run, skip them when nothing
+    # new arrived; "--step checks" always runs them.
+    if step == "checks" or (step == "all" and loaded_something):
+        return run_quality_checks()
+    if step == "all":
+        log.info("No new data. Skipping quality checks.")
+    return True
+
+
 def main():
-    checks_only = "--checks-only" in sys.argv
-    checks_ok = True
+    args = parse_args()
+    setup_logging()
 
-    with engine.connect() as lock_connection:
-
-        got_lock = lock_connection.execute(
-            text("SELECT pg_try_advisory_lock(:key)"),
-            {"key": PIPELINE_LOCK_ID}
-        ).scalar_one()
-        lock_connection.commit()
-
-        if not got_lock:
-            print("Another pipeline run is still in progress. Exiting.")
-            return
-
-        try:
-            loaded_something = False if checks_only else run_all()
-
-            # Quality checks scan whole tables, so run them only when
-            # new data arrived (or when asked with --checks-only).
-            if checks_only or loaded_something:
-                checks_ok = run_quality_checks()
-            else:
-                print("\nNo new data. Skipping quality checks.")
-
-        finally:
-            lock_connection.execute(
-                text("SELECT pg_advisory_unlock(:key)"),
-                {"key": PIPELINE_LOCK_ID}
-            )
-            lock_connection.commit()
+    try:
+        with pipeline_lock():
+            checks_ok = run(args)
+    except PipelineBusy as error:
+        log.error("%s", error)
+        return EXIT_BUSY
+    except SchemaError as error:
+        log.error("%s", error)
+        return EXIT_SCHEMA
+    except KeyboardInterrupt:
+        log.warning("Stopped; committed chunks are kept. Run again to continue.")
+        return EXIT_INTERRUPTED
+    except Exception:
+        log.exception("Pipeline failed")
+        return EXIT_FAILED
 
     if not checks_ok:
-        sys.exit(1)
+        return EXIT_FAILED
 
-    print("\nPipeline finished.")
+    log.info("Pipeline finished (step: %s).", args.step)
+    return EXIT_OK
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

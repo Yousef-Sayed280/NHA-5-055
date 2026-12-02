@@ -1,262 +1,147 @@
+"""
+CSV -> raw: load the next batches of a CSV file.
+
+    python main.py                  next MAX_BATCHES_PER_RUN batches
+    python main.py --rows 50000     next 50,000 rows
+    python main.py --file x.csv     another file (own checkpoint)
+
+Every batch is one transaction; a stopped run continues after the last one.
+"""
+
 import argparse
+import logging
+import sys
 import time
 from pathlib import Path
 
-import pandas as pd
-from sqlalchemy import text
-
-from config.database import engine
+from config.runtime import (
+    EXIT_BUSY, EXIT_FAILED, EXIT_INTERRUPTED, EXIT_OK,
+    PipelineBusy, pipeline_lock, setup_logging,
+)
+from ingestion.csv_reader import HeaderError, read_batches
 from ingestion.loader import (
-    initialize_control,
-    get_checkpoint,
-    load_batch,
+    get_checkpoint, initialize_control, load_batch, update_status,
 )
 
 
-# ==================================================
-# 1. CONFIGURATION
-# ==================================================
+log = logging.getLogger("ingestion")
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-
 FILE_PATH = PROJECT_ROOT / "data" / "healthcare_raw.csv"
 
 # Rows per batch (one transaction each).
 BATCH_SIZE = 25_000
 
-# Pause between batches. 0 = load as fast as possible.
-INTERVAL_SECONDS = 0
-
+# Batches per run of a plain "python main.py" (4 batches = 100,000 rows).
 # None = process the whole file in one run.
-# Use a number (for example 4) only to test a few batches.
-MAX_BATCHES_PER_RUN = None
+# Ignored when --rows or --until-row is given.
+MAX_BATCHES_PER_RUN = 4
 
 
-# ==================================================
-# 2. UPDATE INGESTION STATUS
-# ==================================================
+def positive_int(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return number
 
-def update_ingestion_status(source_file, status):
-
-    query = text("""
-        UPDATE raw.ingestion_control
-        SET
-            status = :status,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE source_file = :source_file;
-    """)
-
-    with engine.begin() as connection:
-        connection.execute(
-            query,
-            {
-                "source_file": source_file,
-                "status": status,
-            },
-        )
-
-
-# ==================================================
-# 3. READ THE CSV, STARTING AFTER THE CHECKPOINT
-# ==================================================
-
-def read_batches(checkpoint):
-    """
-    Yield (start_row, end_row, chunk). Row 1 is the first data row.
-
-    Rows already loaded are skipped by the CSV parser itself
-    (skiprows), so resuming at row 8,000,000 does not re-parse
-    the first 8,000,000 rows.
-    """
-
-    columns = pd.read_csv(
-        FILE_PATH,
-        nrows=0,
-        encoding="utf-8-sig",
-    ).columns.tolist()
-
-    reader = pd.read_csv(
-        FILE_PATH,
-        chunksize=BATCH_SIZE,
-        dtype=str,
-        keep_default_na=True,
-        encoding="utf-8-sig",
-        header=None,
-        names=columns,
-        skiprows=1 + checkpoint,  # header line + rows already loaded
-    )
-
-    last_row = checkpoint
-
-    for chunk in reader:
-
-        # Pandas can return one empty chunk when nothing is left to read
-        if chunk.empty:
-            continue
-
-        start_row = last_row + 1
-        last_row += len(chunk)
-
-        yield start_row, last_row, chunk
-
-
-# ==================================================
-# 4. COMMAND-LINE OPTIONS
-# ==================================================
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Load the CSV into raw.")
+    parser = argparse.ArgumentParser(description="Load a CSV into raw.")
     parser.add_argument(
-        "--until-row", type=int, default=None,
-        help="Stop after this absolute CSV row (for example 9000000).",
+        "--file", type=Path, default=FILE_PATH,
+        help="CSV to load. Each file name keeps its own checkpoint.",
     )
     parser.add_argument(
-        "--rows", type=int, default=None,
-        help="Load at most this many NEW rows in this run "
-             "(for example 1000000 = one day of data).",
+        "--rows", type=positive_int,
+        help="Load at most this many NEW rows in this run.",
+    )
+    parser.add_argument(
+        "--until-row", type=positive_int,
+        help="Stop after this absolute CSV row.",
     )
     return parser.parse_args()
 
 
-# ==================================================
-# 5. MAIN INGESTION PROCESS
-# ==================================================
-
-def main():
-
-    print("=" * 50)
-    print("HEALTHCARE DATA INGESTION")
-    print("=" * 50)
-
-    # Check whether the CSV exists
-    if not FILE_PATH.exists():
-        raise FileNotFoundError(
-            f"CSV file not found: {FILE_PATH}"
-        )
-
-    source_file = FILE_PATH.name
-
-    print(f"Source file: {source_file}")
-    print(f"Batch size: {BATCH_SIZE:,}")
-    print(f"Interval: {INTERVAL_SECONDS} seconds")
-
-    # Initialize the checkpoint record if necessary
-    initialize_control(source_file)
-
-    # Retrieve the last successfully processed row
-    checkpoint = get_checkpoint(source_file)
-
-    print(f"Last processed row: {checkpoint:,}")
-
-    # Optional limits for this run
-    args = parse_args()
-    stop_row = args.until_row
-
+def get_stop_row(args, checkpoint):
+    """Last CSV row of this run, or None for the whole file."""
+    limits = []
     if args.rows is not None:
-        rows_cap = checkpoint + args.rows
-        stop_row = rows_cap if stop_row is None else min(stop_row, rows_cap)
+        limits.append(checkpoint + args.rows)
+    if args.until_row is not None:
+        limits.append(args.until_row)
+    if not limits and MAX_BATCHES_PER_RUN is not None:
+        limits.append(checkpoint + MAX_BATCHES_PER_RUN * BATCH_SIZE)
+    return min(limits) if limits else None
 
-    if stop_row is not None:
-        print(f"This run stops at row: {stop_row:,}")
 
-        if checkpoint >= stop_row:
-            print("Nothing to load: the checkpoint is already at that row.")
-            return
+def ingest(args):
+    source_file = args.file.name
+    initialize_control(source_file)
+    checkpoint = get_checkpoint(source_file)
+    stop_row = get_stop_row(args, checkpoint)
 
-    update_ingestion_status(source_file, "running")
+    log.info("File %s: %s rows already loaded; this run stops at row %s",
+             source_file, f"{checkpoint:,}",
+             f"{stop_row:,}" if stop_row is not None else "end of file")
 
-    batches_processed = 0
+    if stop_row is not None and stop_row <= checkpoint:
+        log.info("Nothing to load.")
+        return
+
     started = time.monotonic()
-    next_run = time.monotonic()
+    last_row = checkpoint
+    update_status(source_file, "running")
 
     try:
-
-        for start_row, end_row, chunk in read_batches(checkpoint):
-
-            # Trim the last batch so the run stops exactly at stop_row
-            if stop_row is not None and end_row > stop_row:
-                chunk = chunk.iloc[: stop_row - start_row + 1]
-                end_row = stop_row
-
-            # Optional pause between batches
-            if INTERVAL_SECONDS > 0 and batches_processed > 0:
-
-                wait_time = next_run - time.monotonic()
-
-                if wait_time > 0:
-                    print(f"Waiting {wait_time:.1f} seconds...")
-                    time.sleep(wait_time)
-
-            print(f"\nProcessing rows {start_row:,} to {end_row:,}")
-
-            # Load the batch into PostgreSQL
-            load_batch(
-                chunk=chunk,
-                source_file=source_file,
-                start_row=start_row,
-                end_row=end_row,
-            )
-
-            batches_processed += 1
-
-            elapsed = time.monotonic() - started
-            rows_this_run = end_row - checkpoint
-
-            print(
-                f"Batch {batches_processed} completed | "
-                f"{rows_this_run / elapsed:,.0f} rows/second"
-            )
-
-            next_run += INTERVAL_SECONDS
-
-            # Stop when this run's row limit is reached
-            if stop_row is not None and end_row >= stop_row:
-
-                print(f"\nReached row {end_row:,}. Run again to continue.")
-
-                update_ingestion_status(source_file, "pending")
-                return
-
-            # Stop after the configured number of batches
-            if (
-                MAX_BATCHES_PER_RUN is not None
-                and batches_processed >= MAX_BATCHES_PER_RUN
-            ):
-
-                print("\nMaximum batches reached.")
-                print("You can run the script again to resume.")
-
-                update_ingestion_status(source_file, "pending")
-                return
-
-        # The entire CSV has been processed
-        update_ingestion_status(source_file, "completed")
-
-        print("\n" + "=" * 50)
-        print("INGESTION COMPLETED SUCCESSFULLY")
-        print(f"Total batches in this run: {batches_processed}")
-        print("=" * 50)
+        for start_row, end_row, records in read_batches(
+            args.file, checkpoint, BATCH_SIZE, stop_row
+        ):
+            load_batch(records, source_file, start_row, end_row)
+            last_row = end_row
 
     except KeyboardInterrupt:
-
-        # Ctrl+C: the current batch is rolled back; safe to resume.
-        update_ingestion_status(source_file, "pending")
-
-        print("\nStopped by user. Run the script again to resume.")
-
-    except Exception as error:
-
-        update_ingestion_status(source_file, "failed")
-
-        print("\nINGESTION FAILED")
-        print(f"Error: {error}")
-
+        update_status(source_file, "pending")
+        raise
+    except Exception:
+        update_status(source_file, "failed")
         raise
 
+    finished = stop_row is None or last_row < stop_row
+    update_status(source_file, "completed" if finished else "pending")
 
-# ==================================================
-# 6. EXECUTION
-# ==================================================
+    rows = last_row - checkpoint
+    seconds = max(time.monotonic() - started, 0.001)
+    log.info("Loaded %s new rows in %.0f s (%s rows/s). %s",
+             f"{rows:,}", seconds, f"{rows / seconds:,.0f}",
+             "End of file reached." if finished else "Run again to continue.")
+
+
+def main():
+    args = parse_args()
+    setup_logging()
+
+    if not args.file.is_file():
+        log.error("CSV file not found: %s", args.file)
+        return EXIT_FAILED
+
+    try:
+        with pipeline_lock():
+            ingest(args)
+    except PipelineBusy as error:
+        log.error("%s", error)
+        return EXIT_BUSY
+    except HeaderError as error:
+        log.error("%s", error)
+        return EXIT_FAILED
+    except KeyboardInterrupt:
+        log.warning("Stopped; saved batches are kept. Run again to continue.")
+        return EXIT_INTERRUPTED
+    except Exception:
+        log.exception("Ingestion failed")
+        return EXIT_FAILED
+
+    return EXIT_OK
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
