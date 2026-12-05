@@ -1,26 +1,41 @@
-"""
-### Healthcare pipeline
-
-CSV -> raw -> staging (cleansing) -> warehouse -> quality checks
-
-Every task runs a normal project command in the ETL environment; no ETL logic
-lives here. Each run loads the next 4 batches (100,000 rows; see
-`MAX_BATCHES_PER_RUN` in main.py). Steps continue from their own checkpoints,
-so a retry never duplicates data, and backfills make no sense.
-
-**Exit codes:** 1 = failed, 2 = staging layout differs from the rules
-(run `pipeline.py --rebuild` by hand), 3 = another run is active.
-"""
-
 from datetime import datetime, timedelta
+import subprocess
 
 from airflow.providers.standard.operators.bash import BashOperator
+from airflow.providers.standard.operators.python import ShortCircuitOperator
 from airflow.sdk import DAG, TaskGroup
 
 
+def has_new_database_rows():
+    """Return True only when source.surgical_encounters_raw has rows past the checkpoint."""
+    check_script = """
+from sqlalchemy import text
+from config.database import engine
+
+with engine.connect() as conn:
+    has_new = conn.execute(text('''
+        SELECT COALESCE(MAX(source_id), 0) > COALESCE(
+            (SELECT last_processed_row
+             FROM raw.ingestion_control
+             WHERE source_file = 'source.surgical_encounters_raw'),
+            0
+        )
+        FROM source.surgical_encounters_raw;
+    ''')).scalar_one()
+
+print("1" if has_new else "0")
+"""
+    result = subprocess.run(
+        ["/opt/etl-venv/bin/python", "-c", check_script],
+        cwd="/opt/etl",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.strip() == "1"
+
+
 def etl_task(task_id, command, **kwargs):
-    # "exec": a stop signal from Airflow reaches Python directly, so it can
-    # roll back and update its status.
     return BashOperator(
         task_id=task_id,
         bash_command=f"cd /opt/etl && exec /opt/etl-venv/bin/python {command}",
@@ -30,9 +45,8 @@ def etl_task(task_id, command, **kwargs):
 
 with DAG(
     dag_id="healthcare_pipeline",
-    description="CSV -> raw -> staging -> warehouse -> quality checks",
-    doc_md=__doc__,
-    schedule="@daily",
+    description="Monthly DB Source -> raw -> staging -> warehouse -> quality checks",
+    schedule="@monthly",
     start_date=datetime(2026, 1, 1),
     catchup=False,
     max_active_runs=1,
@@ -41,15 +55,14 @@ with DAG(
         "owner": "data-engineering",
         "retries": 2,
         "retry_delay": timedelta(minutes=2),
-        "execution_timeout": timedelta(hours=1),
+        "execution_timeout": timedelta(hours=2),
     },
-    tags=["healthcare", "etl"],
+    tags=["healthcare", "etl", "monthly", "db-source"],
 ) as dag:
 
-    check_source = BashOperator(
-        task_id="check_source_file",
-        bash_command="test -s /opt/etl/data/healthcare_raw.csv "
-                     "|| { echo 'CSV is missing or empty'; exit 1; }",
+    check_new_rows = ShortCircuitOperator(
+        task_id="check_new_database_rows",
+        python_callable=has_new_database_rows,
         retries=0,
     )
 
@@ -61,7 +74,6 @@ with DAG(
         facts = etl_task("load_facts", "pipeline.py --step facts")
         dimensions >> facts
 
-    # A failed check stays failed until the data is fixed: no retries
     checks = etl_task("quality_checks", "pipeline.py --step checks", retries=0)
 
-    check_source >> ingest >> staging >> warehouse >> checks
+    check_new_rows >> ingest >> staging >> warehouse >> checks

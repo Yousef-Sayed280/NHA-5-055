@@ -1,6 +1,7 @@
 """Write CSV batches into the raw layer and keep the load checkpoint."""
 
 import json
+from psycopg.types.json import Jsonb
 import logging
 
 from sqlalchemy import text
@@ -70,13 +71,11 @@ def load_batch(records, source_file, start_row, end_row):
 
             with connection.connection.driver_connection.cursor() as cursor:
                 with cursor.copy(
-                    "COPY tmp_raw_batch (source_row_number, payload) FROM STDIN"
+                    "COPY tmp_raw_batch (source_row_number, payload) FROM STDIN WITH (FORMAT BINARY)"
                 ) as copy:
+                    copy.set_types(["int8", "jsonb"])
                     for row_number, record in enumerate(records, start=start_row):
-                        copy.write_row((
-                            row_number,
-                            json.dumps(record, ensure_ascii=False),
-                        ))
+                        copy.write_row((row_number, Jsonb(record)))
 
             inserted = max(connection.execute(text("""
                 INSERT INTO raw.healthcare_records
