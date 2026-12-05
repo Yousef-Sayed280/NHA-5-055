@@ -1,0 +1,98 @@
+# Healthcare data pipeline: warehouse database + ETL code
+#
+#   docker compose up -d                    start the warehouse database
+#   docker compose run --rm etl             staging + warehouse + checks
+#   docker compose down                     stop (data is kept)
+#   docker compose down -v                  stop AND delete all data
+#
+# Settings and passwords come from .env (copy .env.example to .env).
+# Airflow is a second file on top of this one: docker-compose.airflow.yml
+
+services:
+  # -------------------------------------------------------------------
+  # Data warehouse database
+  # -------------------------------------------------------------------
+  db:
+    # The major version must match the data in the volume: 17 cannot open
+    # a database created by 19.
+    image: postgres:19-alpine
+    container_name: ${DB_CONTAINER_NAME:-healthcare_postgres}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?set it in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?set it in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+    ports:
+      # Reachable from this computer only. Outside port 5433, because a
+      # locally installed PostgreSQL usually uses 5432. Containers use db:5432.
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    # Sized for Docker Desktop with 4 GB of memory.
+    shm_size: 512mb
+    command:
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - work_mem=32MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - max_wal_size=4GB
+      - -c
+      - checkpoint_timeout=15min
+    volumes:
+      # PostgreSQL 18+ images need the mount here, NOT at .../postgresql/data
+      - postgres_data:/var/lib/postgresql
+      # Runs once, when the volume is empty
+      - ./database/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # -------------------------------------------------------------------
+  # ETL code and its Python libraries. Started per command, then removed:
+  #   docker compose run --rm etl python main.py
+  #   docker compose run --rm etl python pipeline.py --step warehouse
+  # -------------------------------------------------------------------
+  etl:
+    build: .
+    image: healthcare-etl:latest
+    profiles: ["etl"]
+    environment:
+      # Only what the ETL needs (not the Airflow secrets in .env). Inside
+      # Docker, the database is reached by its service name.
+      POSTGRES_HOST: db
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      WAREHOUSE_CHUNK_ROWS: ${WAREHOUSE_CHUNK_ROWS:-250000}
+    volumes:
+      - ./data:/app/data:ro
+    depends_on:
+      db:
+        condition: service_healthy
+
+  data-entry-ui:
+    build: ./ui
+    container_name: surgiq_entry_ui
+    restart: unless-stopped
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "127.0.0.1:8501:8501"
+    volumes:
+      - ./ui:/app:ro
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  postgres_data:

@@ -1,0 +1,20 @@
+# Secrets
+.env
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Data and logs (too large / private - never commit)
+data/
+*.csv
+logs/
+
+# Airflow runtime files (added by the orchestration part)
+airflow/logs/
+
+# Editor / OS
+.vscode/
+.DS_Store
+Thumbs.db

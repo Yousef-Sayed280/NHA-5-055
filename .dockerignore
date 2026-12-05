@@ -1,0 +1,13 @@
+# Keep the image small and free of secrets and data
+.env
+.venv/
+data/
+logs/
+__pycache__/
+*.pyc
+.vscode/
+.git/
+*.csv
+docs/
+airflow/
+docker-compose*.yml
